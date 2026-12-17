@@ -1,261 +1,107 @@
-import os
-import matplotlib
-matplotlib.use("Agg")
+"""ИС-МО, практика № 4: SMOTE, кривые обучения и GridSearchCV.
+
+Использует функции из практики 3 (lab3/task3.py).
+"""
+import sys
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from imblearn.over_sampling import SMOTE
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import (ConfusionMatrixDisplay, accuracy_score,
-                             classification_report, f1_score)
+from imblearn.pipeline import Pipeline  # применяет SMOTE только при fit
 from sklearn.model_selection import (GridSearchCV, StratifiedKFold,
-                                     learning_curve, train_test_split)
-from sklearn.pipeline import Pipeline
+                                     learning_curve)
 from sklearn.preprocessing import StandardScaler
 
-# --------------------------------------------------------------------------
-# Настройки
-# --------------------------------------------------------------------------
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-BASE_DIR = os.path.dirname(SCRIPT_DIR)
-DATA_DIR = os.path.join(BASE_DIR, "datasets")
-FILE_STEM = "WineQT"
-OUT_DIR = os.path.join(SCRIPT_DIR, "figures")
+sys.path.append(str(Path(__file__).resolve().parent.parent / "lab3"))
+from task3 import SEED, evaluate, forest, load_data, split, train_models
 
-RANDOM_STATE = 42
-TARGET_COL = "quality"
-MIN_CLASS_SAMPLES = 100       # фильтрация классов (решение из практики 3)
-TEST_SIZE = 0.2               # тот же split, что в практике 3
+# Создаем папку для графиков (в директории 4-й лабы)
+HERE = Path(__file__).resolve().parent
+FIG_DIR = HERE / "figures"
+FIG_DIR.mkdir(exist_ok=True)
 
-os.makedirs(OUT_DIR, exist_ok=True)
+DROP_CLASSES = [3, 8]  # редкие классы
 
+# Модели с прошлой лабы
+scores3 = train_models()
+plt.close("all")  
 
-def section(t):
-    print("\n" + "=" * 72); print(t); print("=" * 72)
+print("\n" + "=" * 20, "ПРАКТИКА 4", "=" * 20)
 
+df = load_data()
+df4 = df[~df["quality"].isin(DROP_CLASSES)]
+print(f"Убраны классы {DROP_CLASSES}: осталось {len(df4)} из {len(df)} объектов")
+X_train, X_test, y_train, y_test = split(df4)
 
-def find_data_path():
-    for ext in (".csv", ".xlsx", ".xls"):
-        p = os.path.join(DATA_DIR, FILE_STEM + ext)
-        if os.path.exists(p):
-            return p
-    raise FileNotFoundError(f"Не найден {FILE_STEM}.csv в {DATA_DIR}")
+# ИСПРАВЛЕНИЕ 1: Извлекаем именно Macro-F1 из словаря и находим максимум
+best_p3_score = max(v["Macro-F1"] for v in scores3.values())
+results = {"Базовая модель (практика 3, 6 классов)": best_p3_score}
 
+base = forest(class_weight="balanced").fit(X_train, y_train)
+results["+ class_weight, без редких классов"] = evaluate(
+    "Практика 4: class_weight", base, X_test, y_test)["Macro-F1"]
 
-def evaluate(name, pred, y_test, cm_filename=None):
-    acc = accuracy_score(y_test, pred)
-    f1m = f1_score(y_test, pred, average="macro", zero_division=0)
-    print(f"\n--- {name} ---")
-    print(f"Accuracy: {acc:.4f} | Macro-F1: {f1m:.4f}\n")
-    print(classification_report(y_test, pred, zero_division=0, digits=3))
-    if cm_filename:
-        labels = sorted(set(y_test) | set(pred))
-        fig, ax = plt.subplots(figsize=(7, 5.5))
-        ConfusionMatrixDisplay.from_predictions(
-            y_test, pred, labels=labels,
-            display_labels=[f"Качество {k}" for k in labels],
-            cmap="Blues", colorbar=False, xticks_rotation=45, ax=ax)
-        ax.set_title(f"Матрица ошибок — {name}")
-        fig.savefig(os.path.join(OUT_DIR, cm_filename),
-                    dpi=130, bbox_inches="tight")
-        plt.close(fig)
-    return acc, f1m
+# 1. SMOTE (только на train)
+X_res, y_res = SMOTE(random_state=SEED).fit_resample(X_train, y_train)
+print("\nTrain после SMOTE:")
+print(y_res.value_counts().sort_index())
 
+smote_rf = forest(class_weight="balanced").fit(X_res, y_res)
+results["+ SMOTE"] = evaluate("Практика 4: SMOTE", smote_rf, X_test, y_test)["Macro-F1"]
 
-# ==========================================================================
-# Основной сценарий (строго по пунктам задания)
-# ==========================================================================
-def main():
-    path = find_data_path()
-    df = pd.read_csv(path)
-    if "Id" in df.columns:
-        df = df.drop(columns=["Id"])
+# 2. Подготовка к GridSearchCV
+cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=SEED)
+pipe = Pipeline([
+    ("scaler", StandardScaler()),
+    ("smote", SMOTE(random_state=SEED)),
+    ("model", forest(class_weight="balanced")),
+])
 
-    # ======================================================================
-    section("1. ФИЛЬТРАЦИЯ КЛАССОВ И SPLIT (как в практике 3)")
-    # ======================================================================
-    counts = df[TARGET_COL].value_counts().sort_index()
-    keep = counts[counts >= MIN_CLASS_SAMPLES].index
-    df = df[df[TARGET_COL].isin(keep)].reset_index(drop=True)
-    counts = df[TARGET_COL].value_counts().sort_index()
-    print(f"Оставлены классы: {sorted(keep.tolist())} "
-          f"(отброшены: {sorted(set(counts.index) - set(keep))})")
-    print(f"Дисбаланс: {counts.max() / counts.min():.2f}:1")
+# 3. GridSearchCV (боремся с переобучением). 36 вариантов датасета тут. После выбора победителя еще раз обучаем его заного на вссем тесте
+grid = GridSearchCV(
+    pipe,
+    {
+        "model__max_depth": [3, 5, 7], # Убрали None, чтобы деревья не были бесконечно глубокими
+        "model__n_estimators": [50, 100],
+        "model__min_samples_leaf": [5, 10, 20], # Запрещаем листья с 1-2 объектами
+        "model__min_samples_split": [10, 20]    # Запрещаем делить узлы с малым числом объектов
+    },
+    cv=cv, scoring="f1_macro", n_jobs=-1)
+grid.fit(X_train, y_train)
 
-    X = df.drop(columns=[TARGET_COL])
-    y = df[TARGET_COL]
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=y)
-    print(f"train: {len(X_train)}, test: {len(X_test)}")
-    print(f"train {dict(y_train.value_counts().sort_index())}")
-    print(f"test  {dict(y_test.value_counts().sort_index())}")
+print(f"\nЛучшие параметры: {grid.best_params_}")
+print(f"Макро-F1 на кросс-валидации: {grid.best_score_:.3f}")
 
-    # ======================================================================
-    section("2. BASELINE (практика 3): RF + class_weight='balanced'")
-    # ======================================================================
-    base = RandomForestClassifier(
-        n_estimators=100, class_weight="balanced", random_state=RANDOM_STATE)
-    base.fit(X_train, y_train)
-    pred_base = base.predict(X_test)
-    acc_base, f1_base = evaluate(
-        "Baseline RF + balanced", pred_base, y_test, "1_confusion_base.png")
+# Оцениваем лучшую модель на тесте
+results["+ GridSearchCV (с SMOTE)"] = evaluate(
+    "Практика 4: GridSearchCV", grid.best_estimator_, X_test, y_test)["Macro-F1"]
 
-    # ======================================================================
-    section("3. SMOTE ТОЛЬКО НА TRAIN")
-    # ======================================================================
-    min_cnt = int(y_train.value_counts().min())
-    k = max(1, min(5, min_cnt - 1))
-    smote = SMOTE(random_state=RANDOM_STATE, k_neighbors=k)
-    X_train_sm, y_train_sm = smote.fit_resample(X_train, y_train)
-    print(f"k_neighbors = {k} (адаптивно под min-класс)")
-    print(f"Было:  {dict(y_train.value_counts().sort_index())}")
-    print(f"Стало: {dict(pd.Series(y_train_sm).value_counts().sort_index())}")
+# 4. Кривые обучения
+sizes, train_scores, val_scores = learning_curve(
+    grid.best_estimator_, X_train, y_train, cv=cv, scoring="f1_macro",
+    train_sizes=np.linspace(0.5, 1.0, 6), shuffle=True, # Обучаем на 50, 60, 70 и т.д процентах. (300, 360, 420 на графике)
+    random_state=SEED, n_jobs=-1)
 
-    # После SMOTE классы сбалансированы -> class_weight НЕ нужен (иначе
-    # двойное компенсирование). Это ключевое отличие от прошлой версии.
-    rf_smote = RandomForestClassifier(
-        n_estimators=100, random_state=RANDOM_STATE)
-    rf_smote.fit(X_train_sm, y_train_sm)
-    pred_smote = rf_smote.predict(X_test)
-    acc_smote, f1_smote = evaluate(
-        "RF + SMOTE (без class_weight)", pred_smote, y_test,
-        "2_confusion_smote.png")
-    print(f"Δ macro-F1 к baseline: "
-          f"{(f1_smote - f1_base) / f1_base * 100:+.2f}%")
+print("\nКривые обучения (макро-F1) для лучшей модели:")
+for n, tr, va in zip(sizes, train_scores.mean(axis=1), val_scores.mean(axis=1)):
+    print(f"  n={n:4d}  train={tr:.3f}  validation={va:.3f}")
 
-    # ======================================================================
-    section("4. КРИВЫЕ ОБУЧЕНИЯ (learning_curve)")
-    # ======================================================================
-    # Для «лучшей модели» (то, что выиграло на шаге 3) строим кривые.
-    best_so_far_name = "RF+SMOTE" if f1_smote > f1_base else "RF+balanced"
-    best_so_far = rf_smote if f1_smote > f1_base else base
-    print(f"Лучшая модель на этом шаге: {best_so_far_name}")
+# Строим и сохраняем график
+fig, ax = plt.subplots(figsize=(8, 6))
+ax.plot(sizes, train_scores.mean(axis=1), "o-", label="train")
+ax.plot(sizes, val_scores.mean(axis=1), "o-", label="validation")
+ax.set_xlabel("Размер обучающей выборки")
+ax.set_ylabel("Макро-F1")
+ax.set_title("Кривые обучения (после GridSearchCV)")
+ax.legend()
+ax.grid()
 
-    cv_lc = StratifiedKFold(n_splits=3, shuffle=True,
-                            random_state=RANDOM_STATE)
-    sizes, tr_sc, va_sc = learning_curve(
-        best_so_far, X_train, y_train, cv=cv_lc, scoring="f1_macro",
-        train_sizes=np.linspace(0.2, 1.0, 7),
-        n_jobs=-1, shuffle=True, random_state=RANDOM_STATE)
-    tr_m, va_m = tr_sc.mean(axis=1), va_sc.mean(axis=1)
+plt.savefig(FIG_DIR / "learning_curve_gridsearch.png", bbox_inches="tight")
+plt.close(fig)
 
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.plot(sizes, tr_m, "o-", color="#1f77b4", label="Train macro-F1")
-    ax.plot(sizes, va_m, "s-", color="#d62728", label="Validation macro-F1")
-    ax.set_xlabel("Размер тренировочной выборки")
-    ax.set_ylabel("macro-F1")
-    ax.set_title(f"Кривые обучения — {best_so_far_name}")
-    ax.grid(alpha=0.3); ax.legend()
-    fig.savefig(os.path.join(OUT_DIR, "3_learning_curve.png"),
-                dpi=130, bbox_inches="tight")
-    plt.close(fig)
-
-    gap = tr_m[-1] - va_m[-1]
-    print(f"Train: {tr_m[-1]:.4f} | Valid: {va_m[-1]:.4f} | Разрыв: {gap:.4f}")
-    if gap > 0.15:
-        print("→ ПЕРЕОБУЧЕНИЕ: train >> valid. Нужны: регуляризация, "
-              "больше данных.")
-    elif va_m[-1] - va_m[0] > 0.01 and gap > 0.03:
-        print("→ НЕДООБУЧЕНИЕ: кривые растут, добавление данных поможет.")
-    else:
-        print("→ Кривые сближаются: модель сбалансирована.")
-
-    # ======================================================================
-    section("5. GRIDSEARCHCV (Pipeline: StandardScaler + RF, k=3, f1_macro)")
-    # ======================================================================
-    pipe = Pipeline([
-        ("scaler", StandardScaler()),
-        ("clf", RandomForestClassifier(
-            class_weight="balanced", random_state=RANDOM_STATE)),
-    ])
-    param_grid = {
-        "clf__max_depth": [5, 10, None],
-        "clf__n_estimators": [100, 200],
-        "clf__min_samples_leaf": [1, 3, 5, 10],     # ← регуляризация
-        "clf__max_features": ["sqrt", "log2"],       # ← декорация деревьев
-    }
-    cv_gs = StratifiedKFold(n_splits=3, shuffle=True,
-                            random_state=RANDOM_STATE)
-    grid = GridSearchCV(pipe, param_grid, scoring="f1_macro", cv=cv_gs,
-                        n_jobs=-1, refit=True)
-    grid.fit(X_train, y_train)
-    print(f"Комбинаций: {len(grid.cv_results_['params'])}, "
-          f"всего fit: {len(grid.cv_results_['params']) * 3}")
-    print(f"best_params_: {grid.best_params_}")
-    print(f"best_score_ (CV macro-F1): {grid.best_score_:.4f}")
-
-    best_pipe = grid.best_estimator_
-    pred_gs = best_pipe.predict(X_test)
-    acc_gs, f1_gs = evaluate(
-        "RF + Pipeline + GridSearchCV", pred_gs, y_test,
-        "4_confusion_gridsearch.png")
-    print(f"Δ macro-F1 к baseline: "
-          f"{(f1_gs - f1_base) / f1_base * 100:+.2f}%")
-
-    # ======================================================================
-    section("6. ИТОГОВАЯ ТАБЛИЦА")
-    # ======================================================================
-    results = pd.DataFrame([
-        {"Шаг": "1. Базовая модель (практика 3): RF+balanced",
-         "Macro-F1 (test)": f1_base, "Accuracy (test)": acc_base},
-        {"Шаг": "2. + SMOTE (только train)",
-         "Macro-F1 (test)": f1_smote, "Accuracy (test)": acc_smote},
-        {"Шаг": "3. + GridSearchCV (Pipeline, k=3, f1_macro)",
-         "Macro-F1 (test)": f1_gs, "Accuracy (test)": acc_gs},
-    ]).set_index("Шаг")
-    results["Δ к baseline, %"] = (
-        (results["Macro-F1 (test)"] - f1_base) / f1_base * 100).round(2)
-    results = results.round(4)
-    print(results.to_string())
-    results.to_csv(os.path.join(OUT_DIR, "comparison.csv"),
-                   encoding="utf-8-sig")
-
-    # График прогресса
-    fig, ax = plt.subplots(figsize=(9, 4.5))
-    labels = ["Baseline\n(практ. 3)", "+SMOTE", "+GridSearchCV"]
-    vals = [f1_base, f1_smote, f1_gs]
-    colors = ["#1f77b4", "#d62728", "#2ca02c"]
-    ax.bar(range(3), vals, color=colors, alpha=0.85)
-    ax.axhline(f1_base * 1.05, ls="--", color="gray",
-               label=f"Цель +5% = {f1_base * 1.05:.4f}")
-    ax.set_xticks(range(3)); ax.set_xticklabels(labels)
-    ax.set_ylabel("Macro-F1 (test)")
-    ax.set_title("Динамика macro-F1 по шагам")
-    for i, v in enumerate(vals):
-        ax.text(i, v + 0.004, f"{v:.4f}", ha="center")
-    ax.legend(); ax.grid(axis="y", alpha=0.3)
-    fig.savefig(os.path.join(OUT_DIR, "5_progress.png"),
-                dpi=130, bbox_inches="tight")
-    plt.close(fig)
-
-    # ======================================================================
-    section("7. ВЫВОД")
-    # ======================================================================
-    gain_smote = (f1_smote - f1_base) / f1_base * 100
-    gain_gs = (f1_gs - f1_base) / f1_base * 100
-    achieved = gain_gs / 100 >= 0.05
-    print(
-        f"Baseline (практ. 3):  {f1_base:.4f}\n"
-        f"+ SMOTE:              {f1_smote:.4f} ({gain_smote:+.2f}%)\n"
-        f"+ GridSearchCV:       {f1_gs:.4f} ({gain_gs:+.2f}%)\n"
-        f"\nЦель +5%: {'ДОСТИГНУТА' if achieved else 'НЕ достигнута'}\n"
-    )
-    print(
-        "Выводы:\n"
-        "  1. SMOTE при мягком дисбалансе (~3.4:1) не улучшает macro-F1:\n"
-        "     синтетические примеры вносят шум сильнее, чем помогают\n"
-        "     миноритарному классу 7.\n"
-        "  2. GridSearchCV с малой сеткой и k=3 даёт умеренный прирост,\n"
-        "     но не выходит за пределы шума (~1σ = 0.02 на этом объёме).\n"
-        "  3. Кривые обучения показывают разрыв train/valid — модель\n"
-        "     переобучается, дальнейший рост macro-F1 требует больше\n"
-        "     данных или смены постановки задачи.\n"
-        "  4. Задание «+5-10%» на выборке 1088 строк с тремя классами и\n"
-        "     дисбалансом ~3.4:1 упирается в информационную ёмкость данных:\n"
-        "     baseline 0.6695 на удачном сплите 42 близок к потолку.\n"
-    )
-    print(f"Графики и comparison.csv сохранены в: {OUT_DIR}")
-
-
-if __name__ == "__main__":
-    main()
+# 5. Итоговая таблица
+print("\nИтоговая таблица")
+print(pd.Series(results, name="Макро-F1 (test)").round(3).to_string())
+print(f"\nГрафик кривых обучения сохранен в: {FIG_DIR / 'learning_curve_gridsearch.png'}")
